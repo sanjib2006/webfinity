@@ -7,34 +7,44 @@ export default function SlugPage({ params }: { params?: { slug?: string[] } }) {
   const [html, setHtml] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [attemptCount, setAttemptCount] = useState<number>(0);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
-    const path = window.location.pathname + window.location.search;
+    let active = true;
+    const path = (typeof window !== "undefined" ? window.location.pathname + window.location.search : "/");
     const cacheKey = `infiniweb_html:${path}`;
+    let controller: AbortController | null = null;
 
     async function fetchWithRetry(retries = 2) {
-      // Try session cache first
-      const cached = sessionStorage.getItem(cacheKey);
-      if (cached) {
-        setHtml(cached);
-        setLoading(false);
-        return;
-      }
+      setLoading(true);
+      setError(null);
+
+      // try session cache first
+      try {
+        const cached = sessionStorage.getItem(cacheKey);
+        if (cached) {
+          setHtml(cached);
+          setLoading(false);
+          return;
+        }
+      } catch {}
 
       let attempt = 0;
       let backoff = 800;
-      while (attempt <= retries && !cancelled) {
+      while (attempt <= retries && active) {
+        attempt++;
+        setAttemptCount(attempt);
+        controller = new AbortController();
         try {
           const res = await fetch("/api/generate", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ path }),
+            signal: controller.signal,
           });
 
           if (res.status === 429) {
-            attempt++;
             await new Promise((r) => setTimeout(r, backoff));
             backoff *= 2;
             continue;
@@ -47,43 +57,53 @@ export default function SlugPage({ params }: { params?: { slug?: string[] } }) {
 
           const data = await res.json();
           if (data?.html) {
-            if (!cancelled) {
-              setHtml(data.html);
-              try {
-                sessionStorage.setItem(cacheKey, data.html);
-              } catch {}
-            }
+            if (!active) return;
+            setHtml(data.html);
+            try {
+              sessionStorage.setItem(cacheKey, data.html);
+            } catch {}
             setLoading(false);
             return;
           } else {
-            const err = data?.error || "No HTML returned";
-            throw new Error(err);
+            throw new Error(data?.error || "No HTML returned");
           }
         } catch (err: any) {
-          attempt++;
-          if (attempt > retries) {
-            if (!cancelled) {
-              setError(String(err?.message ?? err));
-              setHtml(`<div style="padding:24px;font-family:system-ui,Arial,sans-serif"><h2>Error generating page</h2><pre>${String(err?.message ?? err)}</pre></div>`);
-              setLoading(false);
-            }
+          if (!active) return;
+          if (err?.name === "AbortError") {
+            setError("Request aborted.");
+            setLoading(false);
             return;
           }
-          // wait and retry
+          if (attempt > retries) {
+            setError(String(err?.message ?? err));
+            setHtml(
+              `<div style="padding:24px;font-family:system-ui,Arial,sans-serif"><h2>Error generating page</h2><pre>${String(
+                err?.message ?? err
+              )}</pre><p style="opacity:.8">You may retry or clear the local cache.</p></div>`
+            );
+            setLoading(false);
+            return;
+          }
           await new Promise((r) => setTimeout(r, backoff));
           backoff *= 2;
+          continue;
         }
       }
     }
 
-    fetchWithRetry();
+    fetchWithRetry().catch((e) => {
+      if (active) {
+        setError(String(e?.message ?? e));
+        setLoading(false);
+      }
+    });
 
     return () => {
-      cancelled = true;
+      active = false;
+      if (controller) controller.abort();
     };
   }, [params]);
 
-  // Ensure iframe fills viewport
   const iframeStyle: React.CSSProperties = {
     width: "100vw",
     height: "100vh",
@@ -97,10 +117,21 @@ export default function SlugPage({ params }: { params?: { slug?: string[] } }) {
     background: "white",
   };
 
+  function clearCacheAndReload() {
+    try {
+      const path = window.location.pathname + window.location.search;
+      const cacheKey = `infiniweb_html:${path}`;
+      sessionStorage.removeItem(cacheKey);
+    } catch {}
+    window.location.reload();
+  }
+
   return (
     <>
       {loading && (
         <div
+          role="status"
+          aria-live="polite"
           style={{
             position: "fixed",
             inset: 0,
@@ -114,10 +145,39 @@ export default function SlugPage({ params }: { params?: { slug?: string[] } }) {
         >
           <div style={{ textAlign: "center", color: "#111", fontFamily: "system-ui, -apple-system, Roboto, 'Segoe UI', sans-serif" }}>
             <div style={{ display: "inline-flex", alignItems: "center", gap: 12 }}>
-              <div style={{ width: 44, height: 44, borderRadius: 22, border: "4px solid #0ea5a4", borderTopColor: "transparent", animation: "spin 1s linear infinite" }} />
+              <div
+                style={{
+                  width: 44,
+                  height: 44,
+                  borderRadius: 22,
+                  border: "4px solid #0ea5a4",
+                  borderTopColor: "transparent",
+                  animation: "spin 1s linear infinite",
+                }}
+              />
               <div>
                 <div style={{ fontSize: 16, fontWeight: 600 }}>Loading…</div>
-                <div style={{ fontSize: 13, color: "#555" }}>{error ? "Encountered an error — showing fallback." : "This may take a few seconds."}</div>
+                <div style={{ fontSize: 13, color: "#555" }}>
+                  {error ? "Encountered an error — showing fallback." : "This may take a few seconds."}
+                </div>
+                <div style={{ marginTop: 8, fontSize: 12, color: "#666" }}>
+                  {attemptCount > 0 ? `Attempt ${attemptCount}` : null}
+                </div>
+                <div style={{ marginTop: 10 }}>
+                  <button
+                    onClick={clearCacheAndReload}
+                    style={{
+                      padding: "6px 10px",
+                      fontSize: 13,
+                      borderRadius: 8,
+                      border: "1px solid rgba(0,0,0,0.08)",
+                      background: "white",
+                      cursor: "pointer",
+                    }}
+                  >
+                    Clear cache & retry
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -125,7 +185,6 @@ export default function SlugPage({ params }: { params?: { slug?: string[] } }) {
         </div>
       )}
 
-      {/* Fullscreen iframe */}
       <iframe
         ref={iframeRef}
         title="generated-page"
@@ -133,9 +192,6 @@ export default function SlugPage({ params }: { params?: { slug?: string[] } }) {
         sandbox="allow-scripts allow-forms"
         style={iframeStyle}
       />
-
-      {/* If you want a small close/hide button overlay (optional), you can add an element here.
-          Left commented out intentionally. */}
     </>
   );
 }
